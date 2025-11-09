@@ -1,0 +1,108 @@
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const { Pool } = require('pg');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const JWT_SECRET = process.env.JWT_SECRET || 'change_this_secret';
+
+// Middleware d'authentification
+function auth(req, res, next) {
+  const header = req.headers.authorization;
+  if (!header) return res.status(401).json({ error: 'Pas de token' });
+  const token = header.split(' ')[1];
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Token invalide' });
+  }
+}
+
+// --- ROUTES --- //
+app.post('/api/signup', async (req, res) => {
+  const { email, password, role } = req.body;
+  if (!email || !password) return res.status(400).json({ error: 'Email et mot de passe requis' });
+  const hash = await bcrypt.hash(password, 10);
+  try {
+    const r = await pool.query(
+      'INSERT INTO users (email, password_hash, role) VALUES ($1,$2,$3) RETURNING id,email,role,balance',
+      [email, hash, role || 'player']
+    );
+    const user = r.rows[0];
+    const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, user });
+  } catch (e) {
+    if (e.code === '23505') return res.status(400).json({ error: 'Email déjà utilisé' });
+    console.error(e);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body;
+  const r = await pool.query('SELECT * FROM users WHERE email=$1', [email]);
+  const user = r.rows[0];
+  if (!user) return res.status(400).json({ error: 'Identifiants incorrects' });
+  const ok = await bcrypt.compare(password, user.password_hash);
+  if (!ok) return res.status(400).json({ error: 'Identifiants incorrects' });
+  const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token, user: { id: user.id, email: user.email, role: user.role, balance: user.balance }});
+});
+
+app.get('/api/me', auth, async (req, res) => {
+  const r = await pool.query('SELECT id,email,role,balance FROM users WHERE id=$1', [req.user.id]);
+  res.json(r.rows[0]);
+});
+
+app.post('/api/cards', auth, async (req, res) => {
+  const userId = req.user.id;
+  const { display_name } = req.body;
+  const card_number = '4000' + Math.floor(100000000 + Math.random() * 900000000);
+  const expiry = '12/30';
+  const cvv = ('00' + Math.floor(Math.random() * 1000)).slice(-3);
+
+  const r = await pool.query(
+    'INSERT INTO virtual_cards (user_id, display_name, card_number, expiry_date, cvv) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+    [userId, display_name, card_number, expiry, cvv]
+  );
+  res.json(r.rows[0]);
+});
+
+app.get('/api/cards', auth, async (req, res) => {
+  const r = await pool.query('SELECT id,display_name,card_number,expiry_date,created_at FROM virtual_cards WHERE user_id=$1', [req.user.id]);
+  res.json(r.rows);
+});
+
+app.post('/api/admin/credit', auth, async (req, res) => {
+  if (req.user.role !== 'chef') return res.status(403).json({ error: 'Accès refusé' });
+  const { userEmail, amount, reason } = req.body;
+  try {
+    await pool.query('BEGIN');
+    const u = await pool.query('SELECT id FROM users WHERE email=$1', [userEmail]);
+    if (u.rowCount === 0) throw new Error('Utilisateur introuvable');
+    const userId = u.rows[0].id;
+    await pool.query('UPDATE users SET balance = balance + $1 WHERE id=$2', [amount, userId]);
+    await pool.query('INSERT INTO transactions (user_id, amount, type, metadata) VALUES ($1,$2,$3,$4)', [userId, amount, 'admin_gift', JSON.stringify({ reason })]);
+    await pool.query('COMMIT');
+    res.json({ ok: true });
+  } catch (e) {
+    await pool.query('ROLLBACK');
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/transactions', auth, async (req, res) => {
+  const r = await pool.query('SELECT * FROM transactions WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [req.user.id]);
+  res.json(r.rows);
+});
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`✅ Backend Bank Sim lancé sur :${PORT}`));
